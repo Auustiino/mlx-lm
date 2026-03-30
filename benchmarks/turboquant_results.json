@@ -1,0 +1,80 @@
+{
+  "model": "mlx-community/Qwen3.5-27B-4bit",
+  "head_dim": 256,
+  "n_kv_heads": 4,
+  "n_attention_layers": 16,
+  "n_total_layers": 64,
+  "turboquant_bits": 3,
+  "memory": {
+    "1024": {
+      "std_mb": 145.555,
+      "tq_mb": 112.525,
+      "ratio": 1.2935
+    },
+    "4096": {
+      "std_mb": 346.882,
+      "tq_mb": 214.761,
+      "ratio": 1.6152
+    },
+    "8192": {
+      "std_mb": 615.318,
+      "tq_mb": 351.076,
+      "ratio": 1.7527
+    },
+    "16384": {
+      "std_mb": 1152.188,
+      "tq_mb": 623.706,
+      "ratio": 1.8473
+    },
+    "32768": {
+      "std_mb": 2225.93,
+      "tq_mb": 1168.966,
+      "ratio": 1.9042
+    }
+  },
+  "speed": {
+    "std_tok_s": 27.219,
+    "tq_tok_s": 26.0965,
+    "slowdown_factor": 1.043
+  },
+  "quality": {
+    "prompt_1": {
+      "token_agreement": 0.68,
+      "std_first_100": "Here's a thinking process that leads to the explanation of quantum entanglement:\n\n1.  **Analyze the ",
+      "tq_first_100": "Here's a thinking process that leads to the explanation of quantum entanglement:\n\n1.  **Analyze the "
+    },
+    "prompt_2": {
+      "token_agreement": 0.8267,
+      "std_first_100": "The user wants me to write a Python function to find the longest palindrome substring in a given str",
+      "tq_first_100": "The user wants me to write a Python function to find the longest palindrome substring in a given str"
+    },
+    "prompt_3": {
+      "token_agreement": 0.52,
+      "std_first_100": "Thinking Process:\n\n1.  **Analyze the Request:**\n    *   Source text: \"The weather is beautiful today",
+      "tq_first_100": "Thinking Process:\n\n1.  **Analyze the Request:**\n    *   Source text: \"The weather is beautiful today"
+    },
+    "prompt_4": {
+      "token_agreement": 0.3267,
+      "std_first_100": "This is a common networking question about the two main transport layer protocols. Let me provide a ",
+      "tq_first_100": "This is a common networking question about the two main transport layer protocols. Let me provide a "
+    },
+    "prompt_5": {
+      "token_agreement": 0.6333,
+      "std_first_100": "Here's a thinking process that leads to the story continuation:\n\n1.  **Analyze the Request:**\n    * ",
+      "tq_first_100": "Here's a thinking process that leads to the story continuation:\n\n1.  **Analyze the Request:**\n    * "
+    }
+  },
+  "needle_test": {
+    "std_found": false,
+    "tq_found": false
+  },
+  "unit_tests": {
+    "roundtrip_mse": 0.035274,
+    "cache_append_correct": true,
+    "offset_tracking_correct": true,
+    "trim_correct": true,
+    "empty_cache_works": true,
+    "nbytes_reports_compressed": true,
+    "relative_roundtrip_mse": 0.035321
+  }
+}

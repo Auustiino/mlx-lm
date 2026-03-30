@@ -1,13 +1,147 @@
 # Copyright © 2023-2024 Apple Inc.
 
 import copy
+import math
 from typing import Any, Dict, List, Optional
+
+import numpy as np
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx.utils import tree_flatten, tree_map, tree_unflatten
+from mlx.utils import tree_flatten, tree_map, tree_reduce, tree_unflatten
 
 from .base import create_causal_mask
+
+
+LLOYD_MAX_CENTROIDS = {
+    2: [-1.510418, -0.452780, 0.452780, 1.510418],
+    3: [
+        -2.151946,
+        -1.343909,
+        -0.756005,
+        -0.245094,
+        0.245094,
+        0.756005,
+        1.343909,
+        2.151946,
+    ],
+    4: [
+        -2.732590,
+        -2.069017,
+        -1.618046,
+        -1.256231,
+        -0.942340,
+        -0.656759,
+        -0.388048,
+        -0.128395,
+        0.128395,
+        0.388048,
+        0.656759,
+        0.942340,
+        1.256231,
+        1.618046,
+        2.069017,
+        2.732590,
+    ],
+}
+
+LLOYD_MAX_BOUNDARIES = {
+    bits: [
+        (centroids[i] + centroids[i + 1]) / 2
+        for i in range(len(centroids) - 1)
+    ]
+    for bits, centroids in LLOYD_MAX_CENTROIDS.items()
+}
+
+_TURBOQUANT_EPS = 1e-6
+_TURBOQUANT_ROTATIONS = {}
+_TURBOQUANT_LOOKUPS = {}
+
+
+def _is_power_of_two(value: int) -> bool:
+    return value > 0 and (value & (value - 1)) == 0
+
+
+def _make_hadamard(d: int) -> mx.array:
+    if not _is_power_of_two(d):
+        raise ValueError(f"TurboQuant requires a power-of-two head_dim, got {d}.")
+
+    H = np.array([[1.0]], dtype=np.float32)
+    while H.shape[0] < d:
+        H = np.concatenate(
+            [
+                np.concatenate([H, H], axis=1),
+                np.concatenate([H, -H], axis=1),
+            ],
+            axis=0,
+        )
+    return mx.array(H)
+
+
+def _make_signs(d: int, seed: int) -> mx.array:
+    rng = np.random.RandomState(seed)
+    signs = rng.randint(0, 2, size=d).astype(np.float32)
+    return mx.array(signs * 2.0 - 1.0)
+
+
+def _get_turboquant_rotation(head_dim: int):
+    if head_dim not in _TURBOQUANT_ROTATIONS:
+        H_norm = _make_hadamard(head_dim) / math.sqrt(head_dim)
+        D1 = _make_signs(head_dim, 42)
+        D2 = _make_signs(head_dim, 137)
+        _TURBOQUANT_ROTATIONS[head_dim] = (H_norm, D1, D2)
+    return _TURBOQUANT_ROTATIONS[head_dim]
+
+
+def _get_turboquant_lookup(bits: int):
+    if bits not in LLOYD_MAX_CENTROIDS:
+        raise ValueError(
+            f"TurboQuant currently supports bits in {sorted(LLOYD_MAX_CENTROIDS)}, got {bits}."
+        )
+
+    if bits not in _TURBOQUANT_LOOKUPS:
+        _TURBOQUANT_LOOKUPS[bits] = (
+            mx.array(LLOYD_MAX_CENTROIDS[bits], dtype=mx.float32),
+            mx.array(LLOYD_MAX_BOUNDARIES[bits], dtype=mx.float32),
+        )
+    return _TURBOQUANT_LOOKUPS[bits]
+
+
+def turboquant_quantize(x, H_norm, D1, D2, centroids, boundaries):
+    x = x.astype(mx.float32)
+    norms = mx.sqrt(mx.sum(x * x, axis=-1, keepdims=True))
+    x_hat = x / mx.maximum(norms, _TURBOQUANT_EPS)
+
+    y = ((x_hat * D1) @ H_norm) * D2
+    y_scaled = y * math.sqrt(x.shape[-1])
+    gamma = mx.sqrt(mx.mean(y_scaled * y_scaled, axis=-1, keepdims=True))
+    y_normalized = y_scaled / mx.maximum(gamma, _TURBOQUANT_EPS)
+    indices = mx.sum(y_normalized[..., None] > boundaries, axis=-1)
+
+    return (
+        indices.astype(mx.uint8),
+        gamma.squeeze(-1).astype(mx.float16),
+        norms.squeeze(-1).astype(mx.float16),
+    )
+
+
+def turboquant_dequantize(
+    indices,
+    gamma,
+    norms,
+    H_norm,
+    D1,
+    D2,
+    centroids,
+    head_dim,
+    dtype=mx.float16,
+):
+    y_scaled = centroids[indices.astype(mx.int32)]
+    y_scaled = y_scaled * gamma.astype(mx.float32)[..., None]
+    y = y_scaled / math.sqrt(head_dim)
+    x_hat = ((y * D2) @ H_norm) * D1
+    x = x_hat * norms.astype(mx.float32)[..., None]
+    return x.astype(dtype)
 
 
 def make_prompt_cache(
@@ -320,6 +454,221 @@ class QuantizedKVCache(_BaseCache):
         return tree_reduce(lambda a, x: a + x.nbytes, (self.keys, self.values), 0)
 
 
+class TurboQuantKVCache(_BaseCache):
+    step = 256
+
+    def __init__(self, bits: int = 3, head_dim: Optional[int] = None):
+        _get_turboquant_lookup(bits)
+        self._bits = bits
+        self.head_dim = head_dim
+        if self.head_dim is not None:
+            _get_turboquant_rotation(self.head_dim)
+
+        self.offset = 0
+        self._k_indices = None
+        self._k_scales = None
+        self._k_norms = None
+        self._v_indices = None
+        self._v_scales = None
+        self._v_norms = None
+        self._key_dtype = None
+        self._value_dtype = None
+
+    def _init_storage(self, batch_size: int, n_kv_heads: int, num_steps: int):
+        alloc_steps = (self.step + num_steps - 1) // self.step * self.step
+        index_shape = (batch_size, n_kv_heads, alloc_steps, self.head_dim)
+        meta_shape = (batch_size, n_kv_heads, alloc_steps)
+        return (
+            mx.zeros(index_shape, dtype=mx.uint8),
+            mx.zeros(meta_shape, dtype=mx.float16),
+            mx.zeros(meta_shape, dtype=mx.float16),
+        )
+
+    def _slice_to_offset(self, offset: int):
+        self._k_indices = self._k_indices[..., :offset, :]
+        self._k_scales = self._k_scales[..., :offset]
+        self._k_norms = self._k_norms[..., :offset]
+        self._v_indices = self._v_indices[..., :offset, :]
+        self._v_scales = self._v_scales[..., :offset]
+        self._v_norms = self._v_norms[..., :offset]
+
+    def _ensure_capacity(self, keys, values, from_offset: int):
+        if keys.shape[:3] != values.shape[:3]:
+            raise ValueError("TurboQuantKVCache expects keys and values to match on B/H/S.")
+        if keys.shape[-1] != values.shape[-1]:
+            raise ValueError(
+                "TurboQuantKVCache currently requires keys and values to share head_dim."
+            )
+
+        batch_size, n_kv_heads, num_steps, head_dim = keys.shape
+
+        if self.head_dim is None:
+            self.head_dim = head_dim
+        elif self.head_dim != head_dim:
+            raise ValueError(
+                f"TurboQuantKVCache head_dim mismatch: expected {self.head_dim}, got {head_dim}."
+            )
+
+        _get_turboquant_rotation(self.head_dim)
+
+        if self._k_indices is None or (from_offset + num_steps) > self._k_indices.shape[2]:
+            new_k = self._init_storage(batch_size, n_kv_heads, num_steps)
+            new_v = self._init_storage(batch_size, n_kv_heads, num_steps)
+
+            if self._k_indices is not None:
+                if self._k_indices.shape[:2] != (batch_size, n_kv_heads):
+                    raise ValueError(
+                        "TurboQuantKVCache batch size and KV head count must stay constant."
+                    )
+                if from_offset % self.step != 0:
+                    self._slice_to_offset(from_offset)
+                self._k_indices = mx.concatenate([self._k_indices, new_k[0]], axis=2)
+                self._k_scales = mx.concatenate([self._k_scales, new_k[1]], axis=2)
+                self._k_norms = mx.concatenate([self._k_norms, new_k[2]], axis=2)
+                self._v_indices = mx.concatenate([self._v_indices, new_v[0]], axis=2)
+                self._v_scales = mx.concatenate([self._v_scales, new_v[1]], axis=2)
+                self._v_norms = mx.concatenate([self._v_norms, new_v[2]], axis=2)
+            else:
+                self._k_indices, self._k_scales, self._k_norms = new_k
+                self._v_indices, self._v_scales, self._v_norms = new_v
+
+    def _quantize_and_store(self, keys, values, from_offset: Optional[int] = None):
+        prev = self.offset if from_offset is None else from_offset
+        self._ensure_capacity(keys, values, prev)
+
+        H_norm, D1, D2 = _get_turboquant_rotation(self.head_dim)
+        centroids, boundaries = _get_turboquant_lookup(self._bits)
+
+        k_indices, k_scales, k_norms = turboquant_quantize(
+            keys, H_norm, D1, D2, centroids, boundaries
+        )
+        v_indices, v_scales, v_norms = turboquant_quantize(
+            values, H_norm, D1, D2, centroids, boundaries
+        )
+
+        end = prev + keys.shape[2]
+        self._k_indices[..., prev:end, :] = k_indices
+        self._k_scales[..., prev:end] = k_scales
+        self._k_norms[..., prev:end] = k_norms
+        self._v_indices[..., prev:end, :] = v_indices
+        self._v_scales[..., prev:end] = v_scales
+        self._v_norms[..., prev:end] = v_norms
+        self.offset = max(self.offset, end)
+
+    def _dequantize(self, indices, scales, norms, dtype):
+        H_norm, D1, D2 = _get_turboquant_rotation(self.head_dim)
+        centroids, _ = _get_turboquant_lookup(self._bits)
+        return turboquant_dequantize(
+            indices[..., : self.offset, :],
+            scales[..., : self.offset],
+            norms[..., : self.offset],
+            H_norm,
+            D1,
+            D2,
+            centroids,
+            self.head_dim,
+            dtype=dtype,
+        )
+
+    def update_and_fetch(self, keys, values):
+        self._key_dtype = keys.dtype
+        self._value_dtype = values.dtype
+        self._quantize_and_store(keys, values)
+        return (
+            self._dequantize(self._k_indices, self._k_scales, self._k_norms, keys.dtype),
+            self._dequantize(
+                self._v_indices, self._v_scales, self._v_norms, values.dtype
+            ),
+        )
+
+    def size(self):
+        return self.offset
+
+    @property
+    def state(self):
+        if self._k_indices is None:
+            return []
+        if self.offset == self._k_indices.shape[2]:
+            return (
+                self._k_indices,
+                self._k_scales,
+                self._k_norms,
+                self._v_indices,
+                self._v_scales,
+                self._v_norms,
+            )
+        return (
+            self._k_indices[..., : self.offset, :],
+            self._k_scales[..., : self.offset],
+            self._k_norms[..., : self.offset],
+            self._v_indices[..., : self.offset, :],
+            self._v_scales[..., : self.offset],
+            self._v_norms[..., : self.offset],
+        )
+
+    @state.setter
+    def state(self, v):
+        if v is None or len(v) == 0:
+            self._k_indices = None
+            self._k_scales = None
+            self._k_norms = None
+            self._v_indices = None
+            self._v_scales = None
+            self._v_norms = None
+            self.offset = 0
+            return
+        (
+            self._k_indices,
+            self._k_scales,
+            self._k_norms,
+            self._v_indices,
+            self._v_scales,
+            self._v_norms,
+        ) = v
+        self.offset = self._k_scales.shape[2]
+        self.head_dim = self._k_indices.shape[-1]
+        self._key_dtype = None
+        self._value_dtype = None
+
+    @property
+    def meta_state(self):
+        return tuple(map(str, (self.offset, self._bits, self.head_dim or -1)))
+
+    @meta_state.setter
+    def meta_state(self, v):
+        if v is None or len(v) == 0:
+            self.offset = 0
+            return
+        self.offset, self._bits, self.head_dim = map(int, v)
+        if self.head_dim < 0:
+            self.head_dim = None
+
+    @property
+    def turboquant_bits(self):
+        return self._bits
+
+    def is_trimmable(self):
+        return True
+
+    def trim(self, n):
+        n = min(self.offset, n)
+        self.offset -= n
+        return n
+
+    def make_mask(self, *args, **kwargs):
+        return create_attention_mask(*args, offset=self.offset, **kwargs)
+
+    def empty(self):
+        return self._k_indices is None or self.offset == 0
+
+    @property
+    def nbytes(self):
+        if self._k_indices is None:
+            return 0
+
+        return tree_reduce(lambda a, x: a + x.nbytes, self.state, 0)
+
+
 class KVCache(_BaseCache):
     step = 256
 
@@ -387,6 +736,22 @@ class KVCache(_BaseCache):
                 self.values, group_size=group_size, bits=bits
             )
         return quant_cache
+
+    def to_turboquant(self, bits: int = 3) -> TurboQuantKVCache:
+        turbo_cache = TurboQuantKVCache(
+            bits=bits,
+            head_dim=self.keys.shape[-1] if self.keys is not None else None,
+        )
+        if self.keys is not None:
+            turbo_cache._key_dtype = self.keys.dtype
+            turbo_cache._value_dtype = self.values.dtype
+            turbo_cache._quantize_and_store(
+                self.keys[..., : self.offset, :],
+                self.values[..., : self.offset, :],
+                from_offset=0,
+            )
+        turbo_cache.offset = self.offset
+        return turbo_cache
 
     def make_mask(self, *args, **kwargs):
         return create_attention_mask(*args, offset=self.offset, **kwargs)

@@ -32,6 +32,7 @@ from .models.cache import (
     KVCache,
     QuantizedKVCache,
     RotatingKVCache,
+    TurboQuantKVCache,
     load_prompt_cache,
 )
 from .sample_utils import make_sampler
@@ -197,6 +198,16 @@ def setup_arg_parser():
         default=64,
     )
     parser.add_argument(
+        "--kv-cache-type",
+        type=str,
+        choices=["quantized", "turboquant"],
+        help=(
+            "KV cache compression backend. Defaults to the existing quantized "
+            "path when --kv-bits is set."
+        ),
+        default=None,
+    )
+    parser.add_argument(
         "--quantized-kv-start",
         help="When --kv-bits is set, start quantizing the KV cache "
         "from this step onwards.",
@@ -300,6 +311,29 @@ def maybe_quantize_kv_cache(prompt_cache, quantized_kv_start, kv_group_size, kv_
             prompt_cache[e] = c.to_quantized(group_size=kv_group_size, bits=kv_bits)
 
 
+def maybe_compress_kv_cache(
+    prompt_cache,
+    kv_cache_type,
+    quantized_kv_start,
+    kv_group_size,
+    kv_bits,
+):
+    if kv_bits is None:
+        return
+
+    if kv_cache_type == "turboquant":
+        for e, c in enumerate(prompt_cache):
+            if hasattr(c, "to_turboquant") and c.offset >= quantized_kv_start:
+                prompt_cache[e] = c.to_turboquant(bits=kv_bits)
+    else:
+        maybe_quantize_kv_cache(
+            prompt_cache,
+            quantized_kv_start=quantized_kv_start,
+            kv_group_size=kv_group_size,
+            kv_bits=kv_bits,
+        )
+
+
 def generate_step(
     prompt: mx.array,
     model: nn.Module,
@@ -311,6 +345,7 @@ def generate_step(
     prompt_cache: Optional[Any] = None,
     prefill_step_size: int = 2048,
     kv_bits: Optional[int] = None,
+    kv_cache_type: Optional[str] = None,
     kv_group_size: int = 64,
     quantized_kv_start: int = 0,
     prompt_progress_callback: Optional[Callable[[int, int], None]] = None,
@@ -336,6 +371,9 @@ def generate_step(
         prefill_step_size (int): Step size for processing the prompt.
         kv_bits (int, optional): Number of bits to use for KV cache quantization.
           None implies no cache quantization. Default: ``None``.
+        kv_cache_type (str, optional): KV cache compression backend. ``None``
+          and ``"quantized"`` use the existing quantized cache flow while
+          ``"turboquant"`` uses TurboQuant compression. Default: ``None``.
         kv_group_size (int): Group size for KV cache quantization. Default: ``64``.
         quantized_kv_start (int): Step to begin using a quantized KV cache.
            when ``kv_bits`` is non-None. Default: ``0``.
@@ -373,7 +411,8 @@ def generate_step(
     prompt_progress_callback = prompt_progress_callback or (lambda *_: None)
 
     quantize_cache_fn = functools.partial(
-        maybe_quantize_kv_cache,
+        maybe_compress_kv_cache,
+        kv_cache_type=kv_cache_type,
         quantized_kv_start=quantized_kv_start,
         kv_group_size=kv_group_size,
         kv_bits=kv_bits,
@@ -478,6 +517,7 @@ def speculative_generate_step(
     prompt_cache: Optional[Any] = None,
     prefill_step_size: int = 512,
     kv_bits: Optional[int] = None,
+    kv_cache_type: Optional[str] = None,
     kv_group_size: int = 64,
     quantized_kv_start: int = 0,
 ) -> Generator[Tuple[mx.array, mx.array, bool], None, None]:
@@ -502,6 +542,9 @@ def speculative_generate_step(
         prefill_step_size (int): Step size for processing the prompt.
         kv_bits (int, optional): Number of bits to use for KV cache quantization.
           None implies no cache quantization. Default: ``None``.
+        kv_cache_type (str, optional): KV cache compression backend. ``None``
+          and ``"quantized"`` use the existing quantized cache flow while
+          ``"turboquant"`` uses TurboQuant compression. Default: ``None``.
         kv_group_size (int): Group size for KV cache quantization. Default: ``64``.
         quantized_kv_start (int): Step to begin using a quantized KV cache.
            when ``kv_bits`` is non-None. Default: ``0``.
@@ -525,7 +568,8 @@ def speculative_generate_step(
     sampler = sampler or (lambda x: mx.argmax(x, axis=-1))
 
     quantize_cache_fn = functools.partial(
-        maybe_quantize_kv_cache,
+        maybe_compress_kv_cache,
+        kv_cache_type=kv_cache_type,
         quantized_kv_start=quantized_kv_start,
         kv_group_size=kv_group_size,
         kv_bits=kv_bits,
@@ -1422,14 +1466,38 @@ def main():
             args.prompt_cache_file,
             return_metadata=True,
         )
-        if isinstance(prompt_cache[0], QuantizedKVCache):
-            if args.kv_bits is not None and args.kv_bits != prompt_cache[0].bits:
+        quantized_cache = next(
+            (c for c in prompt_cache if isinstance(c, QuantizedKVCache)), None
+        )
+        turboquant_cache = next(
+            (c for c in prompt_cache if isinstance(c, TurboQuantKVCache)), None
+        )
+        if quantized_cache is not None:
+            if args.kv_cache_type == "turboquant":
+                raise ValueError(
+                    "--prompt-cache-file contains a quantized KV cache, but "
+                    "--kv-cache-type=turboquant was requested."
+                )
+            if args.kv_bits is not None and args.kv_bits != quantized_cache.bits:
                 raise ValueError(
                     "--kv-bits does not match the kv cache loaded from --prompt-cache-file."
                 )
-            if args.kv_group_size != prompt_cache[0].group_size:
+            if args.kv_group_size != quantized_cache.group_size:
                 raise ValueError(
                     "--kv-group-size does not match the kv cache loaded from --prompt-cache-file."
+                )
+        if turboquant_cache is not None:
+            if args.kv_cache_type == "quantized":
+                raise ValueError(
+                    "--prompt-cache-file contains a TurboQuant KV cache, but "
+                    "--kv-cache-type=quantized was requested."
+                )
+            if (
+                args.kv_bits is not None
+                and args.kv_bits != turboquant_cache.turboquant_bits
+            ):
+                raise ValueError(
+                    "--kv-bits does not match the TurboQuant cache loaded from --prompt-cache-file."
                 )
 
     # Building tokenizer_config
@@ -1524,6 +1592,7 @@ def main():
         max_kv_size=args.max_kv_size,
         prompt_cache=prompt_cache if using_cache else None,
         kv_bits=args.kv_bits,
+        kv_cache_type=args.kv_cache_type,
         kv_group_size=args.kv_group_size,
         quantized_kv_start=args.quantized_kv_start,
         draft_model=draft_model,
